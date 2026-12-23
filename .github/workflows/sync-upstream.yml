@@ -9,26 +9,69 @@ concurrency:
   group: sync-upstream-main
   cancel-in-progress: false
 jobs:
-  sync:
+  prepare:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 10
+    outputs:
+      base: ${{ steps.merge.outputs.base }}
+      candidate: ${{ steps.merge.outputs.candidate }}
     steps:
-      - name: Require workflow-capable sync credential
-        env:
-          SYNC_UPSTREAM_TOKEN: ${{ secrets.SYNC_UPSTREAM_TOKEN }}
-        run: test -n "$SYNC_UPSTREAM_TOKEN"
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
           ref: main
-          token: ${{ secrets.SYNC_UPSTREAM_TOKEN }}
-      - name: Merge candidate without overwriting fork modifications
+          persist-credentials: false
+      - name: Prepare immutable merge without running candidate code
+        id: merge
         run: |
+          set -euo pipefail
+          base=$(git rev-parse HEAD)
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git remote add upstream https://github.com/QuantumNous/new-api.git
-          git fetch upstream main
-          git merge upstream/main --no-edit
+          git fetch --no-tags https://github.com/QuantumNous/new-api.git refs/heads/main
+          git merge --no-edit FETCH_HEAD
+          git diff --exit-code --quiet "$base" HEAD -- .github/workflows scripts/verify-fork.sh scripts/fork-maintenance-policy.json || {
+            echo 'Upstream changed CI or policy; review manually.' >&2; exit 1;
+          }
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          if [[ $(git rev-parse HEAD) != "$base" ]]; then
+            git bundle create "$RUNNER_TEMP/candidate.bundle" HEAD "^$base"
+            echo "candidate=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: steps.merge.outputs.candidate != ''
+        with:
+          name: sync-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/candidate.bundle
+          if-no-files-found: error
+          retention-days: 1
+  verify:
+    needs: prepare
+    if: needs.prepare.outputs.candidate != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ needs.prepare.outputs.base }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: sync-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sync
+      - name: Check exact candidate and ancestry
+        env:
+          EXPECTED: ${{ needs.prepare.outputs.candidate }}
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/sync/candidate.bundle"
+          git bundle verify "$bundle"
+          git fetch --no-tags "$bundle" HEAD
+          test "$(git rev-parse FETCH_HEAD)" = "$EXPECTED"
+          git merge-base --is-ancestor HEAD "$EXPECTED"
+          git checkout --detach "$EXPECTED"
       - name: Configure portable test scratch
         run: printf 'TMPDIR=%s\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - uses: actions/setup-node@v4
@@ -37,28 +80,44 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
+          cache: false
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version-file: web/package.json
-      - name: Install and check frontend
-        working-directory: web
-        run: |
-          bun install --frozen-lockfile
-          bun run typecheck
-          bun run build
-      - name: Test browser authentication and hosted entry
-        working-directory: web
-        run: |
-          node node_modules/vitest/vitest.mjs run --maxWorkers=2 src/lib/auth-session.test.ts src/features/auth/lib/ src/features/security/__tests__/
-          if test -d src/features/inkos/__tests__; then
-            node node_modules/vitest/vitest.mjs run --maxWorkers=2 src/features/inkos/__tests__/
-          fi
-      - name: Build backend and test authentication contracts
+      - run: bash scripts/verify-fork.sh
+  publish:
+    needs: [prepare, verify]
+    if: github.ref == 'refs/heads/main' && needs.verify.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ needs.prepare.outputs.base }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: sync-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sync
+      - name: Check exact candidate and ancestry
         env:
-          GOWORK: 'off'
+          EXPECTED: ${{ needs.prepare.outputs.candidate }}
         run: |
-          go build ./...
-          (cd relaykit && go build ./...)
-          go test -p=2 ./controller ./middleware ./service -run 'Inkos|Auth|Session|Login' -count=1
-      - name: Publish only tested merge (non-force push)
-        run: git push origin HEAD:main
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/sync/candidate.bundle"
+          git bundle verify "$bundle"
+          git fetch --no-tags "$bundle" HEAD
+          test "$(git rev-parse FETCH_HEAD)" = "$EXPECTED"
+          git merge-base --is-ancestor HEAD "$EXPECTED"
+      # Fresh runner: no candidate checkout, build, cache or test-generated artifact.
+      - name: Fast-forward the tested commit only
+        env:
+          SYNC_UPSTREAM_TOKEN: ${{ secrets.SYNC_UPSTREAM_TOKEN }}
+          EXPECTED: ${{ needs.prepare.outputs.candidate }}
+        run: |
+          set -euo pipefail
+          test -n "$SYNC_UPSTREAM_TOKEN"
+          export GIT_TERMINAL_PROMPT=0
+          git -c credential.helper= -c 'credential.helper=!f() { if [ "$1" = get ]; then printf "username=x-access-token\npassword=%s\n" "$SYNC_UPSTREAM_TOKEN"; fi; }; f' \
+            push https://github.com/${{ github.repository }}.git "$EXPECTED:refs/heads/main"

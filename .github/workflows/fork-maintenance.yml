@@ -1,7 +1,9 @@
 name: Fork maintenance gate
 on:
   push:
-    branches: [main, inkos-integration, newapi-integration]
+    branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read
@@ -13,7 +15,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
       - name: Configure portable test scratch
         run: printf 'TMPDIR=%s\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - uses: actions/setup-node@v4
@@ -22,26 +26,8 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
+          cache: false
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version-file: web/package.json
-      - name: Install and check frontend
-        working-directory: web
-        run: |
-          bun install --frozen-lockfile
-          bun run typecheck
-          bun run build
-      - name: Test browser authentication and hosted entry
-        working-directory: web
-        run: |
-          node node_modules/vitest/vitest.mjs run --maxWorkers=2 src/lib/auth-session.test.ts src/features/auth/lib/ src/features/security/__tests__/
-          if test -d src/features/inkos/__tests__; then
-            node node_modules/vitest/vitest.mjs run --maxWorkers=2 src/features/inkos/__tests__/
-          fi
-      - name: Build backend and test authentication contracts
-        env:
-          GOWORK: 'off'
-        run: |
-          go build ./...
-          (cd relaykit && go build ./...)
-          go test -p=2 ./controller ./middleware ./service -run 'Inkos|Auth|Session|Login' -count=1
+      - run: bash scripts/verify-fork.sh
